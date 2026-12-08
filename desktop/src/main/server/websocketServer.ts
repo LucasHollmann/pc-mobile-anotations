@@ -1,17 +1,23 @@
 import type { IncomingMessage, Server as HttpServer } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import WebSocket, { WebSocketServer } from 'ws'
-import type { createCounterDatabase } from '../database/database'
+import type { createNotesDatabase, Category, Note } from '../database/database'
+import type { SyncPayload } from '../sync/syncService'
 import {
   createDeviceCredential,
   createPairingCode,
   hashDeviceToken,
   isValidPairingRequest,
 } from './pairing'
-import { buildCounterSyncMessage, validateCounterSyncResult } from '../sync/syncService'
+import {
+  buildNotesSyncMessage,
+  buildNotesSyncResult,
+  validateNotesSyncMessage,
+  validateNotesSyncResult,
+} from '../sync/syncService'
 import { getPrivateNetworkInterfaces } from './httpServer'
 
-type CounterDatabase = ReturnType<typeof createCounterDatabase>
+type NotesDatabase = ReturnType<typeof createNotesDatabase>
 type ServerStatus = 'starting' | 'online' | 'offline' | 'error'
 type ConnectionStatus = 'connected' | 'disconnected'
 
@@ -19,23 +25,25 @@ type ServerEvents = {
   onServerStatus: (status: ServerStatus, message?: string) => void
   onConnectionStatus: (status: ConnectionStatus, deviceName?: string) => void
   onNetworkAddresses: (addresses: string[]) => void
+  onNotesChanged: (notes: Note[], categories: Category[]) => void
 }
 
 type PendingSync = {
   resolve: (result: { success: boolean; message: string }) => void
   timer: NodeJS.Timeout
-  value: number
-  version: number
 }
+
+const MAX_WEBSOCKET_FRAME_BYTES = 32 * 1024 * 1024
+const SYNC_TIMEOUT_MS = 20_000
 
 export function createWebSocketServer(
   server: HttpServer | HttpServer[],
-  database: CounterDatabase,
+  database: NotesDatabase,
   events: ServerEvents,
   listenHosts: string[] = [],
 ) {
   const servers = Array.isArray(server) ? server : [server]
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 })
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WEBSOCKET_FRAME_BYTES })
   const authenticated = new Map<WebSocket, string>()
   const pendingSyncs = new Map<string, PendingSync>()
   let activePairing: ReturnType<typeof createPairingCode> | undefined
@@ -137,7 +145,7 @@ export function createWebSocketServer(
         }
         const hello = payload as Record<string, unknown>
         if (
-          hello.protocolVersion !== 1 ||
+          hello.protocolVersion !== 3 ||
           typeof hello.token !== 'string' ||
           hello.token.length > 128 ||
           typeof hello.deviceName !== 'string' ||
@@ -157,7 +165,7 @@ export function createWebSocketServer(
         socket.send(JSON.stringify({
           type: 'hello',
           id: envelope.id,
-          payload: { status: 'connected', protocolVersion: 1 },
+          payload: { status: 'connected', protocolVersion: 3 },
         }))
         emitConnectionStatus()
         return
@@ -172,13 +180,34 @@ export function createWebSocketServer(
         return
       }
 
-      if (envelope.type === 'counter_sync_result') {
+      if (envelope.type === 'notes_sync') {
         if (!authenticated.has(socket)) {
           sendError(socket, envelope.id, 'unauthorized', 'Pairing is required before synchronisation.')
           return
         }
-        if (!validateCounterSyncResult(message)) {
-          sendError(socket, envelope.id, 'invalid_sync_result', 'Counter sync result is invalid.')
+        if (!validateNotesSyncMessage(message)) {
+          sendError(socket, envelope.id, 'invalid_notes_sync', 'Notes sync payload is invalid.')
+          return
+        }
+
+        database.mergeRemoteCategories(message.payload.categories)
+        database.mergeRemoteNotes(message.payload.notes)
+        const snapshot: SyncPayload = {
+          notes: database.getFullNoteSnapshot(),
+          categories: database.getFullCategorySnapshot(),
+        }
+        socket.send(JSON.stringify(buildNotesSyncResult(snapshot, envelope.id)))
+        events.onNotesChanged(snapshot.notes.filter((note) => !note.deleted), snapshot.categories.filter((category) => !category.deleted))
+        return
+      }
+
+      if (envelope.type === 'notes_sync_result') {
+        if (!authenticated.has(socket)) {
+          sendError(socket, envelope.id, 'unauthorized', 'Pairing is required before synchronisation.')
+          return
+        }
+        if (!validateNotesSyncResult(message)) {
+          sendError(socket, envelope.id, 'invalid_sync_result', 'Notes sync result is invalid.')
           return
         }
 
@@ -188,19 +217,13 @@ export function createWebSocketServer(
         }
         clearTimeout(pending.timer)
         pendingSyncs.delete(envelope.id)
-        if (envelope.payload && typeof envelope.payload === 'object') {
-          const resultPayload = envelope.payload as Record<string, unknown>
-          if (
-            resultPayload.status === 'applied' &&
-            resultPayload.value === pending.value &&
-            resultPayload.version === pending.version
-          ) {
-            database.confirmSyncOperation(envelope.id, pending.version)
-            pending.resolve({ success: true, message: 'Android confirmou a gravação do contador.' })
-          } else {
-            pending.resolve({ success: false, message: 'Android rejeitou a alteração; a operação permanece pendente.' })
-          }
-        }
+
+        database.mergeRemoteCategories(message.payload.categories)
+        database.mergeRemoteNotes(message.payload.notes)
+        pending.resolve({
+          success: true,
+          message: `Sincronização concluída. ${message.payload.notes.length} anotações e ${message.payload.categories.length} categorias no Android.`,
+        })
         return
       }
 
@@ -264,35 +287,35 @@ export function createWebSocketServer(
       activePairing = createPairingCode()
       return { code: activePairing.code, expiresAt: activePairing.expiresAt }
     },
-    syncCounter() {
-      const operation = database.createSyncOperation()
+    syncNotes() {
+      const payload: SyncPayload = {
+        notes: database.getFullNoteSnapshot(),
+        categories: database.getFullCategorySnapshot(),
+      }
       const client = [...authenticated.keys()].find((socket) => socket.readyState === WebSocket.OPEN)
       if (!client) {
-        return Promise.resolve({ success: false, message: 'Android desconectado. A operação ficou pendente.' })
+        return Promise.resolve({ success: false, message: 'Android desconectado. Sincronize novamente quando conectar.' })
       }
+
+      const syncMessage = buildNotesSyncMessage(payload)
 
       return new Promise<{ success: boolean; message: string }>((resolve) => {
         const timer = setTimeout(() => {
-          pendingSyncs.delete(operation.id)
-          resolve({ success: false, message: 'Tempo esgotado aguardando confirmação do Android. A operação ficou pendente.' })
-        }, 10_000)
-        pendingSyncs.set(operation.id, {
-          resolve,
-          timer,
-          value: operation.payload.value,
-          version: operation.payload.version,
-        })
+          pendingSyncs.delete(syncMessage.id)
+          resolve({ success: false, message: 'Tempo esgotado aguardando confirmação do Android. Tente novamente.' })
+        }, SYNC_TIMEOUT_MS)
+        pendingSyncs.set(syncMessage.id, { resolve, timer })
 
         try {
-          client.send(JSON.stringify(buildCounterSyncMessage(operation.payload, operation.id)), (error) => {
+          client.send(JSON.stringify(syncMessage), (error) => {
             if (!error) return
             clearTimeout(timer)
-            pendingSyncs.delete(operation.id)
+            pendingSyncs.delete(syncMessage.id)
             resolve({ success: false, message: `Falha ao enviar para Android: ${error.message}` })
           })
         } catch (error) {
           clearTimeout(timer)
-          pendingSyncs.delete(operation.id)
+          pendingSyncs.delete(syncMessage.id)
           resolve({
             success: false,
             message: `Falha ao enviar para Android: ${error instanceof Error ? error.message : 'erro desconhecido'}`,

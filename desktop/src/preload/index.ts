@@ -1,10 +1,54 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
-export type CounterData = {
-  id: number
-  value: number
-  version: number
+export const CATEGORY_ICONS = [
+  'folder',
+  'star',
+  'heart',
+  'home',
+  'briefcase',
+  'book',
+  'tag',
+  'lightbulb',
+  'cart',
+  'calendar',
+] as const
+
+export type CategoryIcon = (typeof CATEGORY_ICONS)[number]
+
+export type NoteData = {
+  id: string
+  title: string
+  description: string
+  imageData: string | null
+  categoryId: string | null
+  createdAt: string
   updatedAt: string
+  version: number
+  deleted: boolean
+}
+
+export type NoteInput = {
+  title: string
+  description: string
+  imageData: string | null
+  categoryId: string | null
+}
+
+export type CategoryData = {
+  id: string
+  name: string
+  icon: CategoryIcon
+  imageData: string | null
+  createdAt: string
+  updatedAt: string
+  version: number
+  deleted: boolean
+}
+
+export type CategoryInput = {
+  name: string
+  icon: CategoryIcon
+  imageData: string | null
 }
 
 export type ServerStatusEvent = {
@@ -20,6 +64,8 @@ export type ConnectionStatusEvent = {
 export type SyncResult = {
   success: boolean
   message: string
+  notes: NoteData[]
+  categories: CategoryData[]
 }
 
 type PairingCode = {
@@ -27,18 +73,22 @@ type PairingCode = {
   expiresAt: number
 }
 
-type Listener<T> = (value: T) => void
-
-function subscribe<T>(channel: string, listener: Listener<T>) {
-  const handler = (_event: Electron.IpcRendererEvent, value: T) => listener(value)
+function subscribe<Args extends unknown[]>(channel: string, listener: (...args: Args) => void) {
+  const handler = (_event: Electron.IpcRendererEvent, ...args: Args) => listener(...args)
   ipcRenderer.on(channel, handler)
   return () => ipcRenderer.removeListener(channel, handler)
 }
 
 const api = {
-  getCounter: () => ipcRenderer.invoke('counter:get') as Promise<CounterData>,
-  setCounter: (value: number) => ipcRenderer.invoke('counter:set', value) as Promise<CounterData>,
-  syncCounter: () => ipcRenderer.invoke('counter:sync') as Promise<SyncResult>,
+  listNotes: () => ipcRenderer.invoke('notes:list') as Promise<NoteData[]>,
+  createNote: (input: NoteInput) => ipcRenderer.invoke('notes:create', input) as Promise<NoteData>,
+  updateNote: (id: string, input: NoteInput) => ipcRenderer.invoke('notes:update', id, input) as Promise<NoteData>,
+  deleteNote: (id: string) => ipcRenderer.invoke('notes:delete', id) as Promise<void>,
+  syncNotes: () => ipcRenderer.invoke('notes:sync') as Promise<SyncResult>,
+  listCategories: () => ipcRenderer.invoke('categories:list') as Promise<CategoryData[]>,
+  createCategory: (input: CategoryInput) => ipcRenderer.invoke('categories:create', input) as Promise<CategoryData>,
+  updateCategory: (id: string, input: CategoryInput) => ipcRenderer.invoke('categories:update', id, input) as Promise<CategoryData>,
+  deleteCategory: (id: string) => ipcRenderer.invoke('categories:delete', id) as Promise<NoteData[]>,
   generatePairingCode: () => ipcRenderer.invoke('pairing:generate-code') as Promise<PairingCode>,
   getServerState: () => ipcRenderer.invoke('server:get-state') as Promise<{
     server: ServerStatusEvent
@@ -46,9 +96,10 @@ const api = {
     addresses: string[]
     port: number
   }>,
-  onServerStatus: (listener: Listener<ServerStatusEvent>) => subscribe('server:status', listener),
-  onConnectionStatus: (listener: Listener<ConnectionStatusEvent>) => subscribe('connection:status', listener),
-  onNetworkAddresses: (listener: Listener<string[]>) => subscribe('network:addresses', listener),
+  onServerStatus: (listener: (value: ServerStatusEvent) => void) => subscribe('server:status', listener),
+  onConnectionStatus: (listener: (value: ConnectionStatusEvent) => void) => subscribe('connection:status', listener),
+  onNetworkAddresses: (listener: (value: string[]) => void) => subscribe('network:addresses', listener),
+  onNotesUpdated: (listener: (notes: NoteData[], categories: CategoryData[]) => void) => subscribe('notes:updated', listener),
 }
 
 contextBridge.exposeInMainWorld('lanSync', api)

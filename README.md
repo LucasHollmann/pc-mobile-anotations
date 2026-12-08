@@ -1,6 +1,6 @@
-# LAN Sync Counter
+# LAN Sync Notes
 
-A Windows desktop app and native Android app for locally persisted counter data and one-way PC-to-Android synchronisation over a trusted LAN. The Electron main process hosts the HTTP/WebSocket server; there is no cloud or external service.
+A Windows desktop app and native Android app for a personal notes app (title, Markdown description, profile image) that synchronises over a trusted LAN. Notes can be created, edited and deleted on either device; a manual sync, triggered from either side, reconciles both devices' notes. The Electron main process hosts the HTTP/WebSocket server; there is no cloud or external service.
 
 ## Requirements
 
@@ -42,10 +42,10 @@ To permit phone-to-PC connections, allow the desktop app or the selected TCP por
 
 Open the `android/` directory in Android Studio, let Gradle sync, select an emulator or USB-connected device, and press **Run**. Enable USB debugging for a physical device. Android Studio must use JDK 17 or newer.
 
-This repository currently does not include the Gradle wrapper. If Android Studio cannot sync it directly, install Gradle and run this once from the `android/` directory with JDK 17+ selected:
+The Gradle wrapper is included. From the `android/` directory, with JDK 17+ selected (`JAVA_HOME` pointed at it) and an `Android/Sdk` installation available, you can also build from the command line:
 
 ```powershell
-gradle wrapper --gradle-version 8.9 --distribution-type bin
+.\gradlew.bat assembleDebug
 .\gradlew.bat installDebug
 ```
 
@@ -55,14 +55,14 @@ gradle wrapper --gradle-version 8.9 --distribution-type bin
 2. Choose **Gerar código de pareamento** on the desktop.
 3. On Android, enter one of the displayed PC IPv4 addresses, port `47831`, and the six-digit code. Select **Conectar**.
 4. Once paired, the Android app saves its device credential locally. Future connections use the saved credential; the code is only needed for first pairing.
-5. Use **Sincronizar com Android** on the desktop. The phone persists the received counter in Room before acknowledging; the desktop reports success only after that acknowledgement.
-
-The PC's persisted counter is the source of truth for this one-way operation. Android-local changes are stored but are replaced by the next desktop sync; values are not merged.
+5. Create, edit or delete notes on either device — each note has a title, a Markdown description and an optional profile image, which is automatically resized and compressed before it is stored. On desktop, creating or editing a note opens a dedicated page with a live, side-by-side Markdown preview; on Android, opening a note shows a read-only rendered view first, with an **Editar** button to switch to editing, and links in the Markdown are clickable and open in the browser. Notes can optionally be filed under a category (a named folder with one of a fixed set of icons); categories are listed alongside notes and, on either device, tapping one filters the view to just its notes, with a way back to the full list.
+6. Use **Sincronizar** / **Sincronizar com Android**, on whichever device you just changed something on. The other device merges the notes it receives, note by note; if the same note changed on both sides since the last sync, the most recently edited version wins. The next sync (from either device) reconciles everything, including deletions.
 
 ## Network and security notes
 
 - Keep both devices on the same trusted LAN. PC Ethernet and phone Wi-Fi work if the network permits communication between clients.
 - The Android client accepts only RFC 1918 private IPv4 addresses. Guest Wi-Fi or client isolation may block the connection.
-- The prototype uses `ws://` without TLS. Pairing credentials and counter traffic are not encrypted; do not send sensitive data.
+- The prototype uses `ws://` without TLS. Pairing credentials and note contents (titles, Markdown descriptions, and images) are not encrypted; do not store sensitive data in a note.
 - Android permits cleartext only in this app, and the client validates the entered address as a private IPv4 before connecting.
 - The desktop server's HTTP health check is `http://<pc-ip>:47831/health`; the WebSocket endpoint is `ws://<pc-ip>:47831/ws`.
+- There is no field-level merge: a conflicting edit to the same note on both devices between syncs is resolved by timestamp, and the older edit is discarded. See `shared/protocol/protocol.md` for the full merge rule.

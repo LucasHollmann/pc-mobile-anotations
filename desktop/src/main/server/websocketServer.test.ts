@@ -4,11 +4,18 @@ import os from 'node:os'
 import path from 'node:path'
 import WebSocket from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createCounterDatabase } from '../database/database'
-import { createSyncResult } from '../sync/syncService'
+import { createNotesDatabase, type Category, type Note } from '../database/database'
+import { buildNotesSyncResult } from '../sync/syncService'
 import { createWebSocketServer } from './websocketServer'
 
 const tempDirs: string[] = []
+
+const noEvents = {
+  onServerStatus: () => undefined,
+  onConnectionStatus: () => undefined,
+  onNetworkAddresses: () => undefined,
+  onNotesChanged: () => undefined,
+}
 
 function nextMessage(socket: WebSocket, type: string) {
   return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -24,6 +31,31 @@ function nextMessage(socket: WebSocket, type: string) {
   })
 }
 
+async function pairAndAuthenticate(socket: WebSocket, server: ReturnType<typeof createWebSocketServer>) {
+  const pairing = server.generatePairingCode()
+  const pairingResultPromise = nextMessage(socket, 'pair_result')
+  socket.send(JSON.stringify({
+    type: 'pair',
+    id: 'pair-request',
+    payload: { deviceName: 'test phone', code: pairing.code },
+  }))
+  const pairingResult = await pairingResultPromise
+  const pairingPayload = pairingResult.payload as Record<string, unknown>
+
+  const helloResultPromise = nextMessage(socket, 'hello')
+  socket.send(JSON.stringify({
+    type: 'hello',
+    id: 'hello-request',
+    payload: {
+      app: 'android',
+      protocolVersion: 3,
+      deviceName: 'test phone',
+      token: pairingPayload.token,
+    },
+  }))
+  await helloResultPromise
+}
+
 afterEach(() => {
   for (const directory of tempDirs.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true })
@@ -34,13 +66,9 @@ describe('websocket server', () => {
   it('rejects a device without a stored pairing credential', async () => {
     const userDataDir = path.join(os.tmpdir(), `lan-sync-unpaired-${Date.now()}-${Math.random().toString(16).slice(2)}`)
     tempDirs.push(userDataDir)
-    const database = createCounterDatabase({ userDataDir })
+    const database = createNotesDatabase({ userDataDir })
     const httpServer = createServer()
-    const server = createWebSocketServer(httpServer, database, {
-      onServerStatus: () => undefined,
-      onConnectionStatus: () => undefined,
-      onNetworkAddresses: () => undefined,
-    })
+    const server = createWebSocketServer(httpServer, database, noEvents)
     const port = await server.start(0)
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`)
 
@@ -55,7 +83,7 @@ describe('websocket server', () => {
         id: 'unpaired-hello',
         payload: {
           app: 'android',
-          protocolVersion: 1,
+          protocolVersion: 3,
           deviceName: 'unpaired phone',
           token: 'not-a-paired-credential',
         },
@@ -76,24 +104,19 @@ describe('websocket server', () => {
     }
   })
 
-  it('keeps a sync operation pending when no paired Android is connected', async () => {
+  it('reports a clear message when no paired Android is connected', async () => {
     const userDataDir = path.join(os.tmpdir(), `lan-sync-offline-${Date.now()}-${Math.random().toString(16).slice(2)}`)
     tempDirs.push(userDataDir)
-    const database = createCounterDatabase({ userDataDir })
+    const database = createNotesDatabase({ userDataDir })
     const httpServer = createServer()
-    const server = createWebSocketServer(httpServer, database, {
-      onServerStatus: () => undefined,
-      onConnectionStatus: () => undefined,
-      onNetworkAddresses: () => undefined,
-    })
+    const server = createWebSocketServer(httpServer, database, noEvents)
 
     try {
       await server.start(0)
-      await expect(server.syncCounter()).resolves.toEqual({
+      await expect(server.syncNotes()).resolves.toEqual({
         success: false,
-        message: 'Android desconectado. A operação ficou pendente.',
+        message: 'Android desconectado. Sincronize novamente quando conectar.',
       })
-      expect(database.listPendingSyncOperations()).toHaveLength(1)
     } finally {
       await server.close()
       await new Promise<void>((resolve, reject) => {
@@ -107,19 +130,15 @@ describe('websocket server', () => {
     }
   })
 
-  it('pairs a device and acknowledges a counter only after its result arrives', async () => {
+  it('pairs a device and merges its notes and categories only after the sync result arrives (desktop-initiated)', async () => {
     const userDataDir = path.join(os.tmpdir(), `lan-sync-server-${Date.now()}-${Math.random().toString(16).slice(2)}`)
     tempDirs.push(userDataDir)
-    const database = createCounterDatabase({ userDataDir })
-    database.setCounter(33)
+    const database = createNotesDatabase({ userDataDir })
+    database.createNote({ title: 'Nota do PC', description: 'conteúdo', imageData: null, categoryId: null })
 
     const httpServer = createServer()
     const statuses: string[] = []
-    const server = createWebSocketServer(httpServer, database, {
-      onServerStatus: (status) => statuses.push(status),
-      onConnectionStatus: () => undefined,
-      onNetworkAddresses: () => undefined,
-    })
+    const server = createWebSocketServer(httpServer, database, { ...noEvents, onServerStatus: (status) => statuses.push(status) })
 
     const port = await server.start(0)
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`)
@@ -128,52 +147,104 @@ describe('websocket server', () => {
         socket.once('open', resolve)
         socket.once('error', reject)
       })
+      await pairAndAuthenticate(socket, server)
 
-      const pairing = server.generatePairingCode()
-      const pairingResultPromise = nextMessage(socket, 'pair_result')
-      socket.send(JSON.stringify({
-        type: 'pair',
-        id: 'pair-request',
-        payload: { deviceName: 'test phone', code: pairing.code },
-      }))
-      const pairingResult = await pairingResultPromise
-      const pairingPayload = pairingResult.payload as Record<string, unknown>
-      expect(pairingPayload.status).toBe('accepted')
-      expect(typeof pairingPayload.token).toBe('string')
-
-      const helloResultPromise = nextMessage(socket, 'hello')
-      socket.send(JSON.stringify({
-        type: 'hello',
-        id: 'hello-request',
-        payload: {
-          app: 'android',
-          protocolVersion: 1,
-          deviceName: 'test phone',
-          token: pairingPayload.token,
-        },
-      }))
-      await helloResultPromise
-
-      const syncResultPromise = server.syncCounter()
-      const syncMessage = await nextMessage(socket, 'counter_sync')
+      const syncResultPromise = server.syncNotes()
+      const syncMessage = await nextMessage(socket, 'notes_sync')
       const syncId = syncMessage.id as string
-      const syncPayload = syncMessage.payload as { value: number; version: number }
-      expect(syncPayload.value).toBe(33)
-      expect(syncPayload.version).toBe(1)
+      const syncPayload = syncMessage.payload as { notes: Note[]; categories: Category[] }
+      expect(syncPayload.notes).toHaveLength(1)
+      expect(syncPayload.notes[0].title).toBe('Nota do PC')
+      expect(syncPayload.categories).toHaveLength(0)
 
-      socket.send(JSON.stringify(createSyncResult(
-        'applied',
-        syncPayload.value,
-        syncPayload.version,
+      const androidOnlyNote: Note = {
+        id: 'android-note',
+        title: 'Nota do Android',
+        description: 'criada no celular',
+        imageData: null,
+        categoryId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        version: 1,
+        deleted: false,
+      }
+      const androidOnlyCategory: Category = {
+        id: 'android-category',
+        name: 'Pessoal',
+        icon: 'heart',
+        imageData: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        version: 1,
+        deleted: false,
+      }
+      socket.send(JSON.stringify(buildNotesSyncResult(
+        { notes: [...syncPayload.notes, androidOnlyNote], categories: [androidOnlyCategory] },
         syncId,
       )))
 
-      await expect(syncResultPromise).resolves.toEqual({
-        success: true,
-        message: 'Android confirmou a gravação do contador.',
-      })
-      expect(database.listPendingSyncOperations()).toHaveLength(0)
+      const syncResult = await syncResultPromise
+      expect(syncResult.success).toBe(true)
+      expect(database.listNotes().map((note) => note.title).sort()).toEqual(['Nota do Android', 'Nota do PC'])
+      expect(database.listCategories().map((category) => category.name)).toEqual(['Pessoal'])
       expect(statuses).toContain('online')
+    } finally {
+      socket.terminate()
+      await server.close()
+      await new Promise<void>((resolve, reject) => {
+        if (!httpServer.listening) {
+          resolve()
+          return
+        }
+        httpServer.close((error) => error ? reject(error) : resolve())
+      })
+      database.close()
+    }
+  })
+
+  it('accepts a notes_sync initiated by the paired Android and merges it immediately', async () => {
+    const userDataDir = path.join(os.tmpdir(), `lan-sync-android-initiated-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+    tempDirs.push(userDataDir)
+    const database = createNotesDatabase({ userDataDir })
+    database.createNote({ title: 'Nota do PC', description: 'conteúdo', imageData: null, categoryId: null })
+
+    const httpServer = createServer()
+    const changedNotes: Note[][] = []
+    const server = createWebSocketServer(httpServer, database, { ...noEvents, onNotesChanged: (notes) => changedNotes.push(notes) })
+
+    const port = await server.start(0)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once('open', resolve)
+        socket.once('error', reject)
+      })
+      await pairAndAuthenticate(socket, server)
+
+      const androidOnlyNote: Note = {
+        id: 'android-note',
+        title: 'Nota do Android',
+        description: 'criada no celular',
+        imageData: null,
+        categoryId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        version: 1,
+        deleted: false,
+      }
+
+      const resultPromise = nextMessage(socket, 'notes_sync_result')
+      socket.send(JSON.stringify({
+        type: 'notes_sync',
+        id: 'android-initiated-sync',
+        payload: { notes: [androidOnlyNote], categories: [] },
+      }))
+      const result = await resultPromise
+      const resultPayload = result.payload as { notes: Note[]; categories: Category[] }
+
+      expect(resultPayload.notes.map((note) => note.title).sort()).toEqual(['Nota do Android', 'Nota do PC'])
+      expect(database.listNotes().map((note) => note.title).sort()).toEqual(['Nota do Android', 'Nota do PC'])
+      expect(changedNotes).toHaveLength(1)
     } finally {
       socket.terminate()
       await server.close()
