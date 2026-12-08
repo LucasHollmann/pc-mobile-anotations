@@ -2,7 +2,7 @@
   "name": "desktop",
   "productName": "LAN Sync Notes",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "main": "dist-electron/main.cjs",
   "engines": {
@@ -16,7 +16,8 @@
     "start": "npm run build && electron .",
     "preview": "vite preview --host 0.0.0.0",
     "check": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "dist:win": "npm run build && electron-builder --win nsis"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",
@@ -30,6 +31,7 @@
     "concurrently": "^10.0.6",
     "cross-env": "^10.1.0",
     "electron": "^44.7.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "typescript": "~6.0.2",
     "vite": "^8.3.0",
@@ -44,5 +46,22 @@
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "ws": "^8.22.0"
+  },
+  "build": {
+    "appId": "com.lansync.notes",
+    "productName": "LAN Sync Notes",
+    "electronVersion": "44.12.1",
+    "asar": false,
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   }
 }

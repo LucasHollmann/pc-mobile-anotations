@@ -1,6 +1,7 @@
 node_modules/
 desktop/dist/
 desktop/dist-electron/
+desktop/release/
 android/.gradle/
 android/local.properties
 android/**/build/
